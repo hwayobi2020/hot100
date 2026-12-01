@@ -121,7 +121,7 @@ def sample_lengths(model, prefix, S):
             seq = lstm_generate(model, x)
         else:                                           # 앞 칸의 상태를 넘겨 가며 한 칸씩 만든다(매번 처음부터 다시 돌지 않음)
             seq = model.generate(input_ids=x, do_sample=True, max_length=MAXW + 2, eos_token_id=END, pad_token_id=PAD,
-                                 suppress_tokens=SUPPRESS, use_cache=True)
+                                 suppress_tokens=SUPPRESS, use_cache=True, top_k=0)   # top_k=0: LSTM처럼 낱말 전체에서 고른다(기본값은 위 50개)
         is_end = seq == END
         pos = torch.where(is_end.any(1), is_end.float().argmax(1), torch.full((len(seq),), MAXW + 1, device=seq.device))
         out[a:a + step] = torch.clamp(pos - 1, max=MAXW).view(-1, S).cpu().numpy()
