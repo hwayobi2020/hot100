@@ -12,7 +12,8 @@ LAYERS  = int(os.environ.get("RS_LAYERS", 4))     # 층 수
 BATCH   = int(os.environ.get("RS_BATCH", 512))    # 한 묶음의 곡 수
 SAMPLES = int(os.environ.get("RS_SAMPLES", 50))   # 곡마다 열을 몇 번 만들어 낼지
 LIMIT   = int(os.environ.get("RS_LIMIT", 0))      # 0이 아니면 학습 곡을 이만큼만 쓴다(시험용)
-KS      = [int(x) for x in os.environ.get("RS_KS", "1").split(",")]   # 시험 곡을 몇 주째까지 보여 줄지
+KS      = [int(x) for x in os.environ.get("RS_KS", "1").split(",") if x]   # 시험 곡을 몇 주째까지 보여 줄지. 비우면 학습만 한다.
+VAL     = float(os.environ.get("RS_VAL", 0.1))    # 학습 곡 가운데 이 몫은 배우지 않고 떼어 두어 손실만 잰다(확인용 곡)
 TRAIN_FROM = os.environ.get("RS_TRAIN_FROM", "")  # 예: 2015-01-01. 비우면 1958년부터 다 쓴다.
 MAXW    = 63                                      # 순위 낱말은 63개까지. 더 긴 곡은 자른다.
 CSV     = "hot-100-current.csv"
@@ -56,8 +57,11 @@ for k in ranks.index:
 train = [s for s in songs if TRAIN_FROM <= s[1] < "2022-01-01"]
 test = [s for s in songs if "2022-01-01" <= s[1] <= "2025-08-31" and not s[3]]
 if LIMIT: train = train[::max(1, len(train) // LIMIT)]
+perm = np.random.RandomState(0).permutation(len(train)); nv = int(len(train) * VAL)
+val = [train[i] for i in sorted(perm[:nv])]; train = [train[i] for i in sorted(perm[nv:])]
 one_week = lambda rows: 100 * np.mean([s[2] == 1 for s in rows if not s[3]])
 SPAN = f"학습 곡 {len(train)}개({min(s[1] for s in train)} ~ {max(s[1] for s in train)}에 들어온 곡, 1주만 있다 나간 곡 {one_week(train):.0f}%), " \
+       f"확인용 곡 {len(val)}개(같은 기간에서 무작위로 떼어 배우지 않은 곡), " \
        f"시험 곡 {len(test)}개(끝난 곡만, 1주만 있다 나간 곡 {one_week(test):.0f}%)"
 print(SPAN + f", 낱말 {V}개")
 
@@ -66,7 +70,8 @@ def pack(rows):
     for i, s in enumerate(rows): x[i, :len(s[4])] = s[4]
     return torch.tensor(x)
 
-Xtr = pack(train)
+Xtr = pack(train); Xva = pack(val)
+LOG = []                                                # 학습 기록. 결과 파일에도 적는다.
 
 class LSTMLM(nn.Module):
     def __init__(self):
@@ -91,21 +96,35 @@ def fit(model, name):
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS)
     lossf = nn.CrossEntropyLoss(ignore_index=PAD)
     n = len(Xtr); t0 = time.time()
-    order = torch.argsort((Xtr != PAD).sum(1))          # 길이가 비슷한 곡끼리 한 묶음
-    batches = [order[i:i + BATCH] for i in range(0, n, BATCH)]
     for ep in range(EPOCHS):
-        model.train(); tot = 0.0
-        for j in torch.randperm(len(batches)).tolist():
-            b = Xtr[batches[j]]
+        model.train(); tot = 0.0; cnt = 0
+        # 묶음은 바퀴마다 무작위로 섞어 만든다. 길이가 비슷한 곡끼리 묶으면 1주짜리 곡만 든 묶음이 생기고,
+        # 묶음마다 손실을 평균하므로 짧은 곡의 "끝" 낱말이 긴 곡의 낱말보다 훨씬 무겁게 들어간다(12-01에 고침).
+        order = torch.randperm(n)
+        for j in range(0, n, BATCH):
+            b = Xtr[order[j:j + BATCH]]
             w = int((b != PAD).sum(1).max()); b = b[:, :w].to(DEV)
             lg = logits_of(model, b[:, :-1])
             loss = lossf(lg.reshape(-1, V), b[:, 1:].reshape(-1))
             opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
-            tot += loss.item()
+            m = int((b[:, 1:] != PAD).sum()); tot += loss.item() * m; cnt += m
         sched.step()
         if ep == 0 or (ep + 1) % 5 == 0 or ep + 1 == EPOCHS:
-            print(f"  {name} {ep + 1}/{EPOCHS}바퀴 손실 {tot / len(batches):.4f} ({time.time() - t0:.0f}초)", flush=True)
+            LOG.append(f"  {name} {ep + 1}/{EPOCHS}바퀴 학습 곡 손실 {tot / cnt:.4f}, 확인용 곡 손실 {held_out_loss(model):.4f} ({time.time() - t0:.0f}초)")
+            print(LOG[-1], flush=True)
     return model
+
+@torch.no_grad()
+def held_out_loss(model):
+    # 배우지 않은 확인용 곡에서 잰 손실. 학습 곡 손실만 내려가고 이 값이 오르면 학습 곡을 외우는 것이다.
+    if len(Xva) == 0: return float("nan")
+    model.eval(); tot = 0.0; cnt = 0
+    for i in range(0, len(Xva), 1024):
+        b = Xva[i:i + 1024]; w = int((b != PAD).sum(1).max()); b = b[:, :w].to(DEV)
+        lg = logits_of(model, b[:, :-1])
+        tot += nn.functional.cross_entropy(lg.reshape(-1, V), b[:, 1:].reshape(-1), ignore_index=PAD, reduction="sum").item()
+        cnt += int((b[:, 1:] != PAD).sum())
+    return tot / cnt
 
 @torch.no_grad()
 def sample_lengths(model, prefix, S):
@@ -143,7 +162,7 @@ def lstm_generate(model, x):
 
 models = {}
 for name, mk in (("LSTM", LSTMLM), ("맘바", make_mamba)):
-    m = mk(); print(f"{name} 매개변수 {sum(p.numel() for p in m.parameters()):,}개")
+    m = mk(); LOG.append(f"{name} 매개변수 {sum(p.numel() for p in m.parameters()):,}개"); print(LOG[-1])
     models[name] = fit(m, name)
 
 def baseline(k):
@@ -152,19 +171,22 @@ def baseline(k):
     for s in train:
         if s[1] >= "2015-01-01" and s[2] >= k and not s[3]:
             tab.setdefault((s[4][k] - 1) // 10, []).append(min(s[2], MAXW))
-    return {b: float(np.median(v)) for b, v in tab.items()}
+    # 함께 돌려주는 것: 그 순위대에서 k주째를 끝으로 나간 곡의 몫(다음 주에 끝날 확률의 기준)
+    return {b: float(np.median(v)) for b, v in tab.items()}, {b: float(np.mean(np.array(v) == k)) for b, v in tab.items()}
 
 lines = [f"설정: 바퀴 {EPOCHS}, 너비 {HIDDEN}, 층 {LAYERS}, 묶음 {BATCH}, 만든 횟수 {SAMPLES}, 장치 {DEV}",
-         SPAN + f", 자료 끝 {last_week}"]
+         SPAN + f", 자료 끝 {last_week}"] + LOG
 for k in KS:
     rows = [s for s in test if s[2] >= k]
     act = np.array([min(s[2], MAXW) for s in rows])
     pre = torch.tensor([s[4][:k + 1] for s in rows])
-    base = baseline(k); allmed = float(np.median(list(base.values())))
+    base, base1 = baseline(k); allmed = float(np.median(list(base.values())))
     pb = np.array([base.get((s[4][k] - 1) // 10, allmed) for s in rows])
     y1 = (act <= k).astype(float)
+    pb1 = np.array([base1.get((s[4][k] - 1) // 10, float(np.mean(list(base1.values())))) for s in rows])
     lines.append(f"\n[{k}주째까지 보고 머문 주 수 맞히기] 시험 곡 {len(rows)}개, 실제 중앙값 {np.median(act):.0f}주, 평균 {act.mean():.1f}주, 다음 주에 끝난 곡 {100 * y1.mean():.0f}%")
-    lines.append(f"  기준(같은 순위대의 중앙값): 평균 {np.abs(pb - act).mean():.2f}주 틀림, 순위 상관 {pd.Series(pb).corr(pd.Series(act), method='spearman'):.3f}")
+    lines.append(f"  기준(같은 순위대의 중앙값): 평균 {np.abs(pb - act).mean():.2f}주 틀림, 순위 상관 {pd.Series(pb).corr(pd.Series(act), method='spearman'):.3f}, "
+                 f"다음 주에 끝난다고 본 몫 {100 * pb1.mean():.0f}%, 그 확률의 오차(브라이어) {np.mean((pb1 - y1) ** 2):.3f}")
     for name, m in models.items():
         ln = sample_lengths(m, pre, SAMPLES); pm = np.median(ln, 1); p1 = (ln <= k).mean(1)
         lines.append(f"  {name}: 평균 {np.abs(pm - act).mean():.2f}주 틀림, 순위 상관 {pd.Series(pm).corr(pd.Series(act), method='spearman'):.3f}, "
@@ -172,6 +194,6 @@ for k in KS:
                      f"그 확률의 오차(브라이어) {np.mean((p1 - y1) ** 2):.3f}")
     lines.append(f"  다음 주에 끝날 확률을 늘 {100 * y1.mean():.0f}%라고 했을 때의 오차(브라이어) {np.mean((y1.mean() - y1) ** 2):.3f}")
 print("\n".join(lines))
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "result"); os.makedirs(OUT, exist_ok=True)
-NAME = "rank_seq_mamba_out" + (f"_from{TRAIN_FROM[:4]}" if TRAIN_FROM else "") + ".txt"
+OUT = os.environ.get("RS_OUT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "result"); os.makedirs(OUT, exist_ok=True)
+NAME = "rank_seq_mamba_out" + (f"_from{TRAIN_FROM[:4]}" if TRAIN_FROM else "") + f"_w{HIDDEN}x{LAYERS}.txt"
 open(os.path.join(OUT, NAME), "w", encoding="utf-8").write("\n".join(lines) + "\n")
