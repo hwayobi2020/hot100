@@ -1,6 +1,7 @@
 """핫100 순위의 열을 끝까지 만들어 내는 모형(맘바, LSTM). 코랩에서 돌린다.
 열: [들어온 때의 5년 묶음, 1주째 순위, 2주째 순위, ..., 끝]
-학습: 2022-01-01 전에 들어온 곡. 시험: 2022-01-01 ~ 2025-08-31에 들어온 곡 가운데 끝난 곡.
+학습: 2022-01-01 전에 들어온 곡(RS_TRAIN_FROM을 주면 그날부터). 시험: 2022-01-01 ~ 2025-08-31에 들어온 곡 가운데 끝난 곡.
+시험 곡은 1주째 순위까지만 보여 주고 머문 주 수를 맞히게 한다(RS_KS로 바꿀 수 있다).
 결과는 화면에 찍고 result/rank_seq_mamba_out.txt 로 저장한다.
 """
 # 설정. 바꿔 가며 돌릴 값은 여기에만 있다.
@@ -11,6 +12,8 @@ LAYERS  = int(os.environ.get("RS_LAYERS", 4))     # 층 수
 BATCH   = int(os.environ.get("RS_BATCH", 512))    # 한 묶음의 곡 수
 SAMPLES = int(os.environ.get("RS_SAMPLES", 50))   # 곡마다 열을 몇 번 만들어 낼지
 LIMIT   = int(os.environ.get("RS_LIMIT", 0))      # 0이 아니면 학습 곡을 이만큼만 쓴다(시험용)
+KS      = [int(x) for x in os.environ.get("RS_KS", "1").split(",")]   # 시험 곡을 몇 주째까지 보여 줄지
+TRAIN_FROM = os.environ.get("RS_TRAIN_FROM", "")  # 예: 2015-01-01. 비우면 1958년부터 다 쓴다.
 MAXW    = 63                                      # 순위 낱말은 63개까지. 더 긴 곡은 자른다.
 CSV     = "hot-100-current.csv"
 URL     = "https://raw.githubusercontent.com/utdata/rwd-billboard-data/main/data-out/hot-100-current.csv"
@@ -50,10 +53,13 @@ songs = []
 for k in ranks.index:
     r = ranks[k]; cens = (last[k] == last_week) or (len(r) > MAXW)
     songs.append((k, first[k], len(r), cens, [period(first[k])] + r[:MAXW] + ([] if cens else [END])))
-train = [s for s in songs if s[1] < "2022-01-01"]
+train = [s for s in songs if TRAIN_FROM <= s[1] < "2022-01-01"]
 test = [s for s in songs if "2022-01-01" <= s[1] <= "2025-08-31" and not s[3]]
 if LIMIT: train = train[::max(1, len(train) // LIMIT)]
-print(f"학습 곡 {len(train)}개, 시험 곡 {len(test)}개(끝난 곡만), 낱말 {V}개")
+one_week = lambda rows: 100 * np.mean([s[2] == 1 for s in rows if not s[3]])
+SPAN = f"학습 곡 {len(train)}개({min(s[1] for s in train)} ~ {max(s[1] for s in train)}에 들어온 곡, 1주만 있다 나간 곡 {one_week(train):.0f}%), " \
+       f"시험 곡 {len(test)}개(끝난 곡만, 1주만 있다 나간 곡 {one_week(test):.0f}%)"
+print(SPAN + f", 낱말 {V}개")
 
 def pack(rows):
     x = np.zeros((len(rows), L), dtype=np.int64)
@@ -149,8 +155,8 @@ def baseline(k):
     return {b: float(np.median(v)) for b, v in tab.items()}
 
 lines = [f"설정: 바퀴 {EPOCHS}, 너비 {HIDDEN}, 층 {LAYERS}, 묶음 {BATCH}, 만든 횟수 {SAMPLES}, 장치 {DEV}",
-         f"학습 곡 {len(train)}개, 시험 곡 {len(test)}개, 자료 끝 {last_week}"]
-for k in (1, 3, 5):
+         SPAN + f", 자료 끝 {last_week}"]
+for k in KS:
     rows = [s for s in test if s[2] >= k]
     act = np.array([min(s[2], MAXW) for s in rows])
     pre = torch.tensor([s[4][:k + 1] for s in rows])
@@ -167,4 +173,5 @@ for k in (1, 3, 5):
     lines.append(f"  다음 주에 끝날 확률을 늘 {100 * y1.mean():.0f}%라고 했을 때의 오차(브라이어) {np.mean((y1.mean() - y1) ** 2):.3f}")
 print("\n".join(lines))
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "result"); os.makedirs(OUT, exist_ok=True)
-open(os.path.join(OUT, "rank_seq_mamba_out.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+NAME = "rank_seq_mamba_out" + (f"_from{TRAIN_FROM[:4]}" if TRAIN_FROM else "") + ".txt"
+open(os.path.join(OUT, NAME), "w", encoding="utf-8").write("\n".join(lines) + "\n")
