@@ -19,10 +19,15 @@ import sys, time, warnings, logging
 import torch, torch.nn as nn
 from transformers import MambaConfig, MambaForCausalLM
 import numpy as np, pandas as pd
+try:
+    import mambapy  # noqa  있으면 학습 때 열을 한 칸씩 돌지 않고 한꺼번에 계산한다(pip install mambapy)
+    USE_MAMBAPY = True
+except Exception:
+    USE_MAMBAPY = False
 warnings.filterwarnings("ignore"); logging.getLogger("transformers").setLevel(logging.ERROR)
 torch.manual_seed(0); np.random.seed(0)
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
-print("장치:", DEV, torch.cuda.get_device_name(0) if DEV == "cuda" else "")
+print("장치:", DEV, torch.cuda.get_device_name(0) if DEV == "cuda" else "", "| mambapy", "있음" if USE_MAMBAPY else "없음(느린 길)")
 
 # 자료. 같은 폴더에 hot-100-current.csv를 올려 두면 그것을 쓰고, 없으면 공개 원본에서 받는다.
 d = pd.read_csv(CSV if os.path.exists(CSV) else URL)
@@ -68,7 +73,7 @@ class LSTMLM(nn.Module):
 
 def make_mamba():
     cfg = MambaConfig(vocab_size=V, hidden_size=HIDDEN, num_hidden_layers=LAYERS, state_size=16, expand=2, conv_kernel=4,
-                      pad_token_id=PAD, bos_token_id=PAD, eos_token_id=END, use_mambapy=False)
+                      pad_token_id=PAD, bos_token_id=PAD, eos_token_id=END, use_mambapy=USE_MAMBAPY)
     return MambaForCausalLM(cfg)
 
 def logits_of(model, x):
@@ -99,26 +104,36 @@ def fit(model, name):
 @torch.no_grad()
 def sample_lengths(model, prefix, S):
     # prefix: (곡 수, k+1) 낱말. 곡마다 S번 이어 만들어 전체 주 수(최대 MAXW)를 돌려준다.
+    # 만든 열에서 끝 표시가 처음 나온 자리로 주 수를 센다. 0번 자리는 5년 묶음 낱말이다.
     model.eval()
     n, k1 = prefix.shape
     out = np.full((n, S), MAXW, dtype=np.int64)
-    step = max(1, 4096 // S)
+    step = max(1, 8192 // S)
     for a in range(0, n, step):
         x = prefix[a:a + step].repeat_interleave(S, 0).to(DEV)
-        done = torch.zeros(len(x), dtype=torch.bool, device=DEV)
-        length = torch.full((len(x),), MAXW, dtype=torch.long, device=DEV)
-        for t in range(k1 - 1, MAXW):                   # 지금까지 t주. 다음 낱말을 뽑는다.
-            act = (~done).nonzero().squeeze(1)
-            if len(act) == 0: break
-            lg = logits_of(model, x[act])[:, -1, :].float()
-            lg[:, PAD] = -1e9; lg[:, P0:] = -1e9
-            nxt = torch.multinomial(torch.softmax(lg, -1), 1).squeeze(1)
-            ended = nxt == END
-            length[act[ended]] = t; done[act[ended]] = True
-            col = torch.full((len(x),), PAD, dtype=torch.long, device=DEV); col[act] = nxt
-            x = torch.cat([x, col.unsqueeze(1)], 1)
-        out[a:a + step] = length.view(-1, S).cpu().numpy()
+        if isinstance(model, LSTMLM):
+            seq = lstm_generate(model, x)
+        else:                                           # 앞 칸의 상태를 넘겨 가며 한 칸씩 만든다(매번 처음부터 다시 돌지 않음)
+            seq = model.generate(input_ids=x, do_sample=True, max_length=MAXW + 2, eos_token_id=END, pad_token_id=PAD,
+                                 suppress_tokens=SUPPRESS, use_cache=True)
+        is_end = seq == END
+        pos = torch.where(is_end.any(1), is_end.float().argmax(1), torch.full((len(seq),), MAXW + 1, device=seq.device))
+        out[a:a + step] = torch.clamp(pos - 1, max=MAXW).view(-1, S).cpu().numpy()
     return out
+
+SUPPRESS = [PAD] + list(range(P0, V))
+
+def lstm_generate(model, x):
+    o, st = model.rnn(model.emb(x)); lg = model.out(o[:, -1])
+    seq = [x]; done = torch.zeros(len(x), dtype=torch.bool, device=x.device)
+    for _ in range(x.shape[1], MAXW + 2):
+        lg = lg.float(); lg[:, SUPPRESS] = -1e9
+        nxt = torch.multinomial(torch.softmax(lg, -1), 1).squeeze(1)
+        nxt = torch.where(done, torch.full_like(nxt, PAD), nxt); done |= nxt == END
+        seq.append(nxt[:, None])
+        if bool(done.all()): break
+        o, st = model.rnn(model.emb(nxt[:, None]), st); lg = model.out(o[:, -1])
+    return torch.cat(seq, 1)
 
 models = {}
 for name, mk in (("LSTM", LSTMLM), ("맘바", make_mamba)):
